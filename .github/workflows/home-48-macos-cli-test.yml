@@ -30,37 +30,42 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
         run: npm run tauri -- build --target universal-apple-darwin --bundles app -- --locked
-      - name: Sign and verify packaged app
+      - name: Sign and archive the universal app
         run: |
           app=src-tauri/target/universal-apple-darwin/release/bundle/macos/KuroCat.app
           mkdir -p staging dist-macos
           ditto "$app" staging/KuroCat.app
           cp LICENSE staging/LICENSE-KuroCat.txt
           cp src/assets/dafeiyu/LICENSE-MIT.txt staging/LICENSE-BigFish.txt
-          ln -s /Applications staging/Applications
           codesign --force --deep --sign - staging/KuroCat.app
-          hdiutil create -volname "KuroCat CLI Test" -srcfolder staging -fs HFS+ -format UDZO dist-macos/KuroCat-v5.1.9-cli-c264e9cf-macos-universal.dmg
-          mount="$(mktemp -d)"
-          hdiutil attach -readonly -nobrowse -mountpoint "$mount" dist-macos/*.dmg
-          trap 'if test -f dist-macos/verification.txt; then cat dist-macos/verification.txt; fi; hdiutil detach "$mount"' EXIT
-          packaged="$mount/KuroCat.app"
+          ditto -c -k --sequesterRsrc staging dist-macos/KuroCat-v5.1.9-cli-c264e9cf-macos-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kurocat-v5.1.9-cli-macos-universal
+          path: dist-macos/*.zip
+          if-no-files-found: error
+      - name: Verify the archived app
+        shell: bash
+        run: |
+          packaged_dir="$(mktemp -d)"
+          ditto -x -k dist-macos/*.zip "$packaged_dir"
+          packaged="$packaged_dir/KuroCat.app"
           {
             git rev-parse HEAD
             sw_vers
             uname -m
             /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$packaged/Contents/Info.plist" || true
             file "$packaged/Contents/MacOS/KuroCat"
-            lipo -verify_arch arm64 x86_64 "$packaged/Contents/MacOS/KuroCat"
+            lipo "$packaged/Contents/MacOS/KuroCat" -verify_arch arm64 x86_64
             lipo -archs "$packaged/Contents/MacOS/KuroCat"
             codesign --verify --deep --strict --all-architectures --verbose=2 "$packaged"
             codesign --display --verbose=4 "$packaged"
-            shasum -a 256 dist-macos/*.dmg
-          } > dist-macos/verification.txt 2>&1
+            shasum -a 256 dist-macos/*.zip
+          } 2>&1 | tee dist-macos/verification.txt
       - name: Smoke test the packaged CLI
         run: |
-          mount="$(mktemp -d)"
-          hdiutil attach -readonly -nobrowse -mountpoint "$mount" dist-macos/*.dmg
-          trap 'hdiutil detach "$mount"' EXIT
+          packaged_dir="$(mktemp -d)"
+          ditto -x -k dist-macos/*.zip "$packaged_dir"
           cat > "$RUNNER_TEMP/window.swift" <<'SWIFT'
           import CoreGraphics
           import Foundation
@@ -77,7 +82,7 @@ jobs:
           SWIFT
           swiftc "$RUNNER_TEMP/window.swift" -o "$RUNNER_TEMP/window-state"
           set +e
-          python3 -u - "$mount/KuroCat.app/Contents/MacOS/KuroCat" "$RUNNER_TEMP/window-state" <<'PY' 2>&1 | tee dist-macos/smoke-test.txt
+          python3 -u - "$packaged_dir/KuroCat.app/Contents/MacOS/KuroCat" "$RUNNER_TEMP/window-state" <<'PY' 2>&1 | tee dist-macos/smoke-test.txt
           import os, pathlib, subprocess, sys, tempfile, time
           binary, probe = sys.argv[1:]
           with tempfile.TemporaryDirectory(prefix="kc-", dir="/tmp") as home:
@@ -130,8 +135,8 @@ jobs:
           exit "$result"
         continue-on-error: true
       - uses: actions/upload-artifact@v4
-        if: ${{ always() && hashFiles('dist-macos/*.dmg') != '' }}
+        if: ${{ always() && hashFiles('dist-macos/*.txt') != '' }}
         with:
-          name: kurocat-v5.1.9-cli-macos-universal
-          path: dist-macos/
+          name: kurocat-v5.1.9-cli-macos-verification
+          path: dist-macos/*.txt
           if-no-files-found: error
