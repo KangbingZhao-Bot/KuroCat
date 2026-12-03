@@ -4,6 +4,8 @@ mod bubble_headroom;
 mod cats;
 mod companion_hooks;
 mod config;
+#[cfg(unix)]
+mod visibility_cli;
 mod game_detect;
 mod gamepad;
 mod handover_stage;
@@ -872,6 +874,39 @@ fn update_macos_window_visible_cache(visible: bool) {
     }
 }
 
+#[cfg(unix)]
+pub fn run_visibility_cli(visible: bool) -> Result<(), String> {
+    visibility_cli::run(&config::app_data_dir(), visible)
+}
+
+#[cfg(unix)]
+fn start_visibility_cli(app: AppHandle) {
+    let listener = match visibility_cli::bind(&config::app_data_dir()) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("[kurocat] could not start visibility CLI: {err}");
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        visibility_cli::serve(listener, |visible| {
+            let handle = app.clone();
+            let (reply, result) = std::sync::mpsc::channel();
+            let dispatched = app.run_on_main_thread(move || {
+                let success = handle
+                    .get_webview_window("main")
+                    .and_then(|window| window.is_visible().ok())
+                    .is_some_and(|current| {
+                        current == visible || apply_pet_visibility(&handle, visible).is_ok()
+                    });
+                let _ = reply.send(success);
+            });
+            dispatched.is_ok()
+                && result.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(false)
+        });
+    });
+}
+
 pub fn is_pet_visible(app: &AppHandle) -> bool {
     #[cfg(windows)]
     if win_needs_win7_ulw() {
@@ -945,6 +980,10 @@ fn linux_keep_open_menu_above_pet(app: &AppHandle) {
 }
 
 pub fn set_pet_visible(app: &AppHandle, visible: bool) {
+    let _ = apply_pet_visibility(app, visible);
+}
+
+fn apply_pet_visibility(app: &AppHandle, visible: bool) -> tauri::Result<()> {
     #[cfg(windows)]
     let on_top = app
         .state::<AppState>()
@@ -976,12 +1015,12 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
         }
         let _ = app.emit("kuro-win7-visibility", visible);
         let _ = app.emit("kuro-pet-visibility", visible);
-        return;
+        return Ok(());
     }
 
     if let Some(win) = app.get_webview_window("main") {
         if visible {
-            let _ = win.show();
+            win.show()?;
             #[cfg(target_os = "macos")]
             {
                 if let Some((px, py, mx, my)) = macos_window::ensure_on_screen(&win, true) {
@@ -1020,12 +1059,13 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
                 settings.y = Some(py + ins.top);
                 save_settings(&settings);
             }
-            let _ = win.hide();
+            win.hide()?;
             #[cfg(target_os = "macos")]
             update_macos_window_visible_cache(false);
         }
     }
     let _ = app.emit("kuro-pet-visibility", visible);
+    Ok(())
 }
 
 pub fn set_pet_always_on_top_with_yield(
@@ -9837,6 +9877,8 @@ pub fn run() {
                 paused_for_setup,
             );
             start_storage_watcher(handle.clone());
+            #[cfg(unix)]
+            start_visibility_cli(handle.clone());
             #[cfg(windows)]
             win_start_single_instance_wake_listener(handle.clone());
             updater::start_background_update_checker(handle.clone());
