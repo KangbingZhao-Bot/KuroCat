@@ -2,6 +2,8 @@
 
 mod cats;
 mod config;
+#[cfg(unix)]
+mod visibility_cli;
 mod game_detect;
 mod i18n;
 mod input_hook;
@@ -374,6 +376,39 @@ fn resize_window_anchored_bottom_right(
     None
 }
 
+#[cfg(unix)]
+pub fn run_visibility_cli(visible: bool) -> Result<(), String> {
+    visibility_cli::run(&config::app_data_dir(), visible)
+}
+
+#[cfg(unix)]
+fn start_visibility_cli(app: AppHandle) {
+    let listener = match visibility_cli::bind(&config::app_data_dir()) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("[kurocat] could not start visibility CLI: {err}");
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        visibility_cli::serve(listener, |visible| {
+            let handle = app.clone();
+            let (reply, result) = std::sync::mpsc::channel();
+            let dispatched = app.run_on_main_thread(move || {
+                let success = handle
+                    .get_webview_window("main")
+                    .and_then(|window| window.is_visible().ok())
+                    .is_some_and(|current| {
+                        current == visible || apply_pet_visibility(&handle, visible).is_ok()
+                    });
+                let _ = reply.send(success);
+            });
+            dispatched.is_ok()
+                && result.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(false)
+        });
+    });
+}
+
 pub fn is_pet_visible(app: &AppHandle) -> bool {
     #[cfg(windows)]
     if win_needs_win7_ulw() {
@@ -385,6 +420,10 @@ pub fn is_pet_visible(app: &AppHandle) -> bool {
 }
 
 pub fn set_pet_visible(app: &AppHandle, visible: bool) {
+    let _ = apply_pet_visibility(app, visible);
+}
+
+fn apply_pet_visibility(app: &AppHandle, visible: bool) -> tauri::Result<()> {
     #[cfg(windows)]
     let on_top = app
         .state::<AppState>()
@@ -415,32 +454,32 @@ pub fn set_pet_visible(app: &AppHandle, visible: bool) {
             win7_layered::reassert_topmost();
         }
         let _ = app.emit("kuro-win7-visibility", visible);
-        return;
+        return Ok(());
     }
 
-    if let Some(win) = app.get_webview_window("main") {
-        if visible {
-            let _ = win.show();
-            #[cfg(target_os = "linux")]
-            if let Some((x, y)) = saved_position {
-                let _ = win.set_position(PhysicalPosition::new(x, y));
-            }
-            #[cfg(windows)]
-            if on_top {
-                win_gentle_reassert_topmost(&win);
-            }
-        } else {
-            #[cfg(target_os = "linux")]
-            if let Ok(position) = win.outer_position() {
-                let state = app.state::<AppState>();
-                let mut settings = state.settings.lock().unwrap();
-                settings.x = Some(position.x);
-                settings.y = Some(position.y);
-                save_settings(&settings);
-            }
-            let _ = win.hide();
+    let win = app.get_webview_window("main").ok_or(tauri::Error::WindowNotFound)?;
+    if visible {
+        win.show()?;
+        #[cfg(target_os = "linux")]
+        if let Some((x, y)) = saved_position {
+            let _ = win.set_position(PhysicalPosition::new(x, y));
         }
+        #[cfg(windows)]
+        if on_top {
+            win_gentle_reassert_topmost(&win);
+        }
+    } else {
+        #[cfg(target_os = "linux")]
+        if let Ok(position) = win.outer_position() {
+            let state = app.state::<AppState>();
+            let mut settings = state.settings.lock().unwrap();
+            settings.x = Some(position.x);
+            settings.y = Some(position.y);
+            save_settings(&settings);
+        }
+        win.hide()?;
     }
+    Ok(())
 }
 
 pub fn set_pet_always_on_top(app: &AppHandle, on_top: bool) {
@@ -5843,6 +5882,8 @@ pub fn run() {
                 paused_for_setup,
             );
             start_storage_watcher(handle.clone());
+            #[cfg(unix)]
+            start_visibility_cli(handle.clone());
             #[cfg(windows)]
             win_start_single_instance_wake_listener(handle.clone());
             updater::start_background_update_checker(handle.clone());
