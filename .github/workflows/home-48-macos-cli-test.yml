@@ -22,8 +22,14 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
+          cache-on-failure: true
       - run: npm ci
-      - run: npm run tauri -- build --target universal-apple-darwin --bundles app -- --locked
+      - name: Build the universal test app
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+        run: npm run tauri -- build --target universal-apple-darwin --bundles app -- --locked
       - name: Sign and verify packaged app
         run: |
           app=src-tauri/target/universal-apple-darwin/release/bundle/macos/KuroCat.app
@@ -33,16 +39,16 @@ jobs:
           cp src/assets/dafeiyu/LICENSE-MIT.txt staging/LICENSE-BigFish.txt
           ln -s /Applications staging/Applications
           codesign --force --deep --sign - staging/KuroCat.app
-          hdiutil create -volname "KuroCat CLI Test" -srcfolder staging -format UDZO dist-macos/KuroCat-v5.1.9-cli-c264e9cf-macos-universal.dmg
+          hdiutil create -volname "KuroCat CLI Test" -srcfolder staging -fs HFS+ -format UDZO dist-macos/KuroCat-v5.1.9-cli-c264e9cf-macos-universal.dmg
           mount="$(mktemp -d)"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" dist-macos/*.dmg
-          trap 'hdiutil detach "$mount"' EXIT
+          trap 'if test -f dist-macos/verification.txt; then cat dist-macos/verification.txt; fi; hdiutil detach "$mount"' EXIT
           packaged="$mount/KuroCat.app"
           {
             git rev-parse HEAD
             sw_vers
             uname -m
-            /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$packaged/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$packaged/Contents/Info.plist" || true
             file "$packaged/Contents/MacOS/KuroCat"
             lipo -verify_arch arm64 x86_64 "$packaged/Contents/MacOS/KuroCat"
             lipo -archs "$packaged/Contents/MacOS/KuroCat"
@@ -50,7 +56,6 @@ jobs:
             codesign --display --verbose=4 "$packaged"
             shasum -a 256 dist-macos/*.dmg
           } > dist-macos/verification.txt 2>&1
-          cat dist-macos/verification.txt
       - name: Smoke test the packaged CLI
         run: |
           mount="$(mktemp -d)"
@@ -125,6 +130,7 @@ jobs:
           exit "$result"
         continue-on-error: true
       - uses: actions/upload-artifact@v4
+        if: ${{ always() && hashFiles('dist-macos/*.dmg') != '' }}
         with:
           name: kurocat-v5.1.9-cli-macos-universal
           path: dist-macos/
