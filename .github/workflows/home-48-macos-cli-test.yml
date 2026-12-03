@@ -1,0 +1,131 @@
+name: HOME-48 macOS CLI test package
+on:
+  push:
+    branches: [home-48/macos-cli-test]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c264e9cf3dd86dbf1fea3b18f8b4f05b4f44d504
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+      - run: npm ci
+      - run: npm run tauri -- build --target universal-apple-darwin --bundles app -- --locked
+      - name: Sign and verify packaged app
+        run: |
+          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/KuroCat.app
+          mkdir -p staging dist-macos
+          ditto "$app" staging/KuroCat.app
+          cp LICENSE staging/LICENSE-KuroCat.txt
+          cp src/assets/dafeiyu/LICENSE-MIT.txt staging/LICENSE-BigFish.txt
+          ln -s /Applications staging/Applications
+          codesign --force --deep --sign - staging/KuroCat.app
+          hdiutil create -volname "KuroCat CLI Test" -srcfolder staging -format UDZO dist-macos/KuroCat-v5.1.9-cli-c264e9cf-macos-universal.dmg
+          mount="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" dist-macos/*.dmg
+          trap 'hdiutil detach "$mount"' EXIT
+          packaged="$mount/KuroCat.app"
+          {
+            git rev-parse HEAD
+            sw_vers
+            uname -m
+            /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$packaged/Contents/Info.plist"
+            file "$packaged/Contents/MacOS/KuroCat"
+            lipo -verify_arch arm64 x86_64 "$packaged/Contents/MacOS/KuroCat"
+            lipo -archs "$packaged/Contents/MacOS/KuroCat"
+            codesign --verify --deep --strict --all-architectures --verbose=2 "$packaged"
+            codesign --display --verbose=4 "$packaged"
+            shasum -a 256 dist-macos/*.dmg
+          } > dist-macos/verification.txt 2>&1
+          cat dist-macos/verification.txt
+      - name: Smoke test the packaged CLI
+        run: |
+          mount="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" dist-macos/*.dmg
+          trap 'hdiutil detach "$mount"' EXIT
+          cat > "$RUNNER_TEMP/window.swift" <<'SWIFT'
+          import CoreGraphics
+          import Foundation
+          let pid = Int(CommandLine.arguments[1])!
+          let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+          let visible = windows.contains { window in
+              guard window[kCGWindowOwnerPID as String] as? Int == pid,
+                    let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                    let width = bounds["Width"] as? Double,
+                    let height = bounds["Height"] as? Double else { return false }
+              return width >= 150 && height >= 150
+          }
+          print(visible ? "visible" : "hidden")
+          SWIFT
+          swiftc "$RUNNER_TEMP/window.swift" -o "$RUNNER_TEMP/window-state"
+          set +e
+          python3 -u - "$mount/KuroCat.app/Contents/MacOS/KuroCat" "$RUNNER_TEMP/window-state" <<'PY' 2>&1 | tee dist-macos/smoke-test.txt
+          import os, pathlib, subprocess, sys, tempfile, time
+          binary, probe = sys.argv[1:]
+          with tempfile.TemporaryDirectory(prefix="kc-", dir="/tmp") as home:
+              env = dict(os.environ, HOME=home)
+              def cli(command):
+                  return subprocess.run([binary, command], env=env, text=True, capture_output=True, timeout=8)
+              def no_instance(command):
+                  result = cli(command)
+                  assert result.returncode == 1 and "No running KuroCat instance" in result.stderr, result
+                  print(f"{command} without instance: exit 1")
+              no_instance("show")
+              with tempfile.TemporaryFile() as log:
+                  gui = subprocess.Popen([binary], env=env, stdout=log, stderr=log)
+                  try:
+                      def expect(state):
+                          for _ in range(40):
+                              assert gui.poll() is None, f"GUI exited: {gui.returncode}"
+                              actual = subprocess.check_output([probe, str(gui.pid)], text=True, timeout=5).strip()
+                              if actual == state:
+                                  return
+                              time.sleep(0.25)
+                          raise RuntimeError(f"WindowServer did not report {state}; last state was {actual}")
+                      socket = pathlib.Path(home, "Library/Application Support/kuro-cat-pet/cli/pet.sock")
+                      for _ in range(80):
+                          if socket.exists() or gui.poll() is not None:
+                              break
+                          time.sleep(0.25)
+                      expect("visible")
+                      for command, state in (("hide", "hidden"), ("hide", "hidden"), ("show", "visible"), ("show", "visible")):
+                          result = cli(command)
+                          assert result.returncode == 0, result
+                          expect(state)
+                          print(f"{command}: exit 0, WindowServer reports {state} for PID {gui.pid}")
+                  except Exception:
+                      log.seek(0)
+                      print(log.read().decode(errors="replace"))
+                      raise
+                  finally:
+                      if gui.poll() is None:
+                          gui.terminate()
+                      try:
+                          gui.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          gui.kill()
+                          gui.wait()
+              no_instance("hide")
+          PY
+          result=${PIPESTATUS[0]}
+          echo "Smoke test exit status: $result" | tee -a dist-macos/smoke-test.txt
+          exit "$result"
+        continue-on-error: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kurocat-v5.1.9-cli-macos-universal
+          path: dist-macos/
+          if-no-files-found: error
